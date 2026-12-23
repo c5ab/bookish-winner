@@ -61,7 +61,7 @@ jobs:
           mkdir -p "$extract_dir"
 
           # Reject path-traversal entries before extraction.
-          python3 - "$archive" "$extract_dir" <<'PY'
+          python3 - "$archive" "$extract_dir" <<'PYTHON'
           import pathlib
           import sys
           import zipfile
@@ -74,7 +74,7 @@ jobs:
                   if target != destination and destination not in target.parents:
                       raise SystemExit(f"Unsafe ZIP entry rejected: {member.filename}")
               zf.extractall(destination)
-          PY
+          PYTHON
 
           mapfile -t settings_files < <(find "$extract_dir" -type f -name settings.gradle -not -path '*/.gradle/*' | sort)
           if (( ${#settings_files[@]} != 1 )); then
@@ -99,11 +99,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK
-        uses: android-actions/setup-android@v3
+      # v4 no longer requests the retired SDK 'tools' package.
+      # The command-line tools (including sdkmanager) are installed by this action.
+      - name: Install Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android platform and build tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            --sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
