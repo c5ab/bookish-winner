@@ -1,0 +1,128 @@
+name: Build Tank Music APK from ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: 'Optional ZIP path at the repository root (leave blank to auto-detect the only ZIP)'
+        required: false
+        type: string
+        default: ''
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Locate and safely extract project ZIP
+        id: source
+        shell: bash
+        env:
+          SOURCE_ZIP_INPUT: ${{ github.event.inputs.source_zip || '' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$SOURCE_ZIP_INPUT" ]]; then
+            archive="$SOURCE_ZIP_INPUT"
+            if [[ "$archive" == */* || ! -f "$archive" ]]; then
+              echo "The selected ZIP must be a file at the repository root: $archive" >&2
+              exit 1
+            fi
+            if [[ "${archive,,}" != *.zip ]]; then
+              echo "The selected file must have a .zip extension: $archive" >&2
+              exit 1
+            fi
+          else
+            mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -printf '%f\n' | sort)
+            if (( ${#archives[@]} == 0 )); then
+              echo "No ZIP found. Upload the Tank Music project ZIP to the repository root." >&2
+              exit 1
+            fi
+            if (( ${#archives[@]} > 1 )); then
+              echo "More than one ZIP was found. Keep only the intended source ZIP, or select one in workflow_dispatch:" >&2
+              printf ' - %s\n' "${archives[@]}" >&2
+              exit 1
+            fi
+            archive="${archives[0]}"
+          fi
+
+          extract_dir="$RUNNER_TEMP/tankmusic-source"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+
+          # Reject path-traversal entries before extraction.
+          python3 - "$archive" "$extract_dir" <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(archive) as zf:
+              for member in zf.infolist():
+                  target = (destination / member.filename).resolve()
+                  if target != destination and destination not in target.parents:
+                      raise SystemExit(f"Unsafe ZIP entry rejected: {member.filename}")
+              zf.extractall(destination)
+          PY
+
+          mapfile -t settings_files < <(find "$extract_dir" -type f -name settings.gradle -not -path '*/.gradle/*' | sort)
+          if (( ${#settings_files[@]} != 1 )); then
+            echo "Expected exactly one settings.gradle in the ZIP; found ${#settings_files[@]}." >&2
+            find "$extract_dir" -maxdepth 4 -type f -print | sort >&2
+            exit 1
+          fi
+
+          project_dir="$(dirname "${settings_files[0]}")"
+          if [[ ! -f "$project_dir/app/build.gradle" ]]; then
+            echo "The extracted project is missing app/build.gradle: $project_dir" >&2
+            exit 1
+          fi
+
+          echo "Using ZIP: $archive"
+          echo "Project directory: $project_dir"
+          echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Assemble debug APK from extracted project
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TankMusic-debug-APK
+          path: ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
